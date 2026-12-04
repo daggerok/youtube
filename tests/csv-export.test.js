@@ -59,3 +59,22 @@ test('the export button uses the shared row builder', () => {
     assert.match(app, /processedVideos\.map\(videoCsvRow\)/);
     assert.doesNotMatch(app, /toISOString\(\);\s*const dateStr/);
 });
+
+test('the export button is the tray icon, its word is the tooltip and the aria-label', () => {
+    const { EXPORT_CSV_TITLE } = vm.runInNewContext(`${csvScript[1]}\n({ EXPORT_CSV_TITLE });`);
+    assert.match(EXPORT_CSV_TITLE, /^Export: /);
+    const button = app.match(/<button\b[^>]*onClick=\{handleExportCSV\}[^>]*>([\s\S]*?)<\/button>/);
+    assert.ok(button, 'the export button must exist');
+    assert.match(button[0], /title=\{EXPORT_CSV_TITLE\}/);
+    assert.match(button[0], /aria-label=\{EXPORT_CSV_TITLE\}/);
+    assert.equal(button[1].trim(), '<TrayIcon />', 'no text or emoji in the button, only the icon');
+    assert.match(button[0], /disabled=\{!videos \|\| videos\.length === 0\}/);
+});
+
+test('the tray icon is an 18 px svg with the arrow down by default', () => {
+    const icon = app.match(/const TrayIcon = [\s\S]*?<\/svg>/);
+    assert.ok(icon, 'index.html must define the TrayIcon helper');
+    assert.match(icon[0], /<svg[^>]*width="18"[^>]*height="18"[^>]*aria-hidden="true"/);
+    assert.match(icon[0], /M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4/);
+    assert.match(icon[0], /up \? [\s\S]*M17 8l-5-5-5 5[\s\S]*: [\s\S]*M7 10l5 5 5-5/);
+});
