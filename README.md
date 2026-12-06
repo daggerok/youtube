@@ -4,6 +4,10 @@
 
 Double-click a video's Name cell in the desktop table (or press the ✏️ button in the Note column) to edit its note inline. Double-clicking the note text drops the caret exactly where you clicked; opening from the ✏️ button (or when the note is empty) puts the caret at the end (the start when there is no text). Opening the editor never scrolls the page: the row stays exactly where you double-clicked it, even for notes taller than the window. Enter saves, Shift+Enter adds a new line, Esc cancels, and clicking away saves. Changes sync to Google Sheets when connected.
 
+## Theme
+
+The toolbar button after the export icon shows the theme in use (☀ light, 🌙 dark). A click moves Light, then Dark, then Auto. An A on the icon means Auto: the page follows the light or dark setting of your system and changes with it at once, without a reload (before 2026-12-05 Auto was a clock from 19:00 to 07:00; a saved clock Auto now reads as Auto). The choice is kept in this browser for this page only (`yt-dashboard-prefs`), and another open tab of the page follows it. Print is always light.
+
 ## prerequisites
 
 ```bash
