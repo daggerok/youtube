@@ -676,6 +676,10 @@
             const m = url.match(/@([a-zA-Z0-9_\\-\\.]+)/);
             return m ? m[1] : null;
         });
+        // The handle of the list on screen, readable after an await.
+        const shownHandleRef = useRef(currentHandle);
+        // Number of the latest channel load; an older one that is still running shows nothing.
+        const loadSeqRef = useRef(0);
         const [showSettings, setShowSettings] = useState(!prefs.apiKey);
         const [logs, setLogs] = useState([]); // {id, msg, ts}
         const [showDebug, setShowDebug] = useState(false);
@@ -979,6 +983,19 @@
             setError(prev => (saved ? (prev === CACHE_ERROR ? null : prev) : CACHE_ERROR));
         }, []);
 
+        const showHandle = (handle) => {
+            shownHandleRef.current = handle;
+            setCurrentHandle(handle);
+        };
+
+        // The handle, the channel id and the list change only together, so an edit always goes
+        // to the channel on screen.
+        const showChannel = (handle, channelId, list) => {
+            showHandle(handle);
+            setCurrentChannelId(channelId);
+            setVideos(list);
+        };
+
         // --- Existing handleFetch (enhanced with Google Sheets) ---
         const handleFetch = async (mode = 'load') => {
             if (!apiKey.trim() && mode !== 'load') {
@@ -988,26 +1005,34 @@
             }
             if (!channelUrl.trim()) return;
 
+            const request = ++loadSeqRef.current;
+            const overtaken = () => request !== loadSeqRef.current;
+
             setLoading(true);
             setError(null);
 
             if (mode !== 'load') setLogs([]);
 
             const handle = extractUsername(channelUrl);
-            setCurrentHandle(handle);
+            // With a list on screen the old channel stays until the new one is loaded.
+            if (!videos) showHandle(handle);
             let meta = getMetaMap()[handle];
 
             try {
                 // 1. Resolve metadata
                 if (!meta || mode === 'refresh') {
                     if (!apiKey.trim()) {
-                        if (mode === 'load') { setLoading(false); return; }
+                        if (mode === 'load') {
+                            if (videos) setError(`Channel @${handle} is not opened: a YouTube API key is needed for a channel this browser does not know yet.`);
+                            return;
+                        }
                     }
                     log(`🔍 API: Resolving channel metadata: @${handle}`);
                     const searchUrl = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=channel&q=${encodeURIComponent(handle)}&key=${apiKey}`;
                     const sRes = await fetch(searchUrl);
                     if (!sRes.ok) throw new Error(`Search API error. Status: ${sRes.status}`);
                     const sData = await sRes.json();
+                    if (overtaken()) return;
 
                     if (!sData.items || sData.items.length === 0) throw new Error(`Channel @${handle} not found.`);
                     const channelId = sData.items[0].id.channelId;
@@ -1026,12 +1051,13 @@
                     log(`⚡ Resolved @${handle} metadata from local map.`);
                 }
 
-                setCurrentChannelId(meta.channelId);
+                if (overtaken()) return;
 
                 // Read cloud state before every YouTube update, including Full Refresh.
                 // loadFromGoogle restores/renews Google auth itself, so this works in the
                 // same startup render instead of waiting for React auth state to catch up.
                 const sheetData = await loadFromGoogle(handle);
+                if (overtaken()) return;
                 const googleReadSucceeded = Array.isArray(sheetData);
                 const cachedData = getCache(meta.channelId) || [];
                 const knownUrls = new Set([
@@ -1056,7 +1082,6 @@
                     } else if (apiKey.trim()) {
                         mode = 'refresh';
                     } else {
-                        setLoading(false);
                         return;
                     }
 
@@ -1067,14 +1092,13 @@
                             created: v.created || nowIso,
                             updated: v.updated || v.created || nowIso
                         }));
-                        setVideos(dataToUse);
+                        showChannel(handle, meta.channelId, dataToUse);
                         // also update cache
                         const cached = setCache(meta.channelId, dataToUse);
                         // Populate a newly-created/empty cloud tab even when no YouTube API key is available,
                         // and send the local edits the sheet has not got yet.
                         const synced = sheetOutdated ? await syncToGoogle(dataToUse, handle) : googleReadSucceeded;
                         reportSaved(cached || synced);
-                        setLoading(false);
                         return;
                     }
                 }
@@ -1093,6 +1117,7 @@
                     const pRes = await fetch(playlistItemsUrl);
                     if (!pRes.ok) throw new Error(`Playlist API Error. Status: ${pRes.status}`);
                     const pData = await pRes.json();
+                    if (overtaken()) return;
 
                     if (pData.items) {
                         for (let item of pData.items) {
@@ -1197,7 +1222,7 @@
                     updated: v.updated || v.created || finalNowIso
                 }));
 
-                setVideos(finalData);
+                showChannel(handle, meta.channelId, finalData);
                 const cached = setCache(meta.channelId, finalData);
 
                 // Only write after a successful cloud read. This prevents a transient
@@ -1207,9 +1232,9 @@
 
             } catch (err) {
                 log(`❌ Error: ${err.message}`);
-                setError(err.message);
+                if (!overtaken()) setError(err.message);
             } finally {
-                setLoading(false);
+                if (!overtaken()) setLoading(false);
             }
         };
 
@@ -1470,7 +1495,8 @@
                 updateGsConfig({ spreadsheetId: sid, spreadsheetUrl: surl(sid) });
                 log('✅ Tab ensured: ' + tab);
 
-                if (sheetData.length > 0) {
+                // Another channel was opened meanwhile: these rows are not for the list on screen.
+                if (sheetData.length > 0 && shownHandleRef.current === currentHandle) {
                     setVideos(sheetData);
                     if (currentChannelId) setCache(currentChannelId, sheetData);
                     log(`☁️ Loaded ${sheetData.length} videos from tab: ${tab}`);
