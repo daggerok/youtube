@@ -96,7 +96,8 @@ test('a url missing from the sheet is appended, nothing is cleared', async () =>
 
 test('status and note edits sync one row, list syncs keep the full write', () => {
     assert.match(app, /syncToGoogle\(next, currentHandle, next\.find\(v => v\.url === url\)\)/);
-    assert.match(app, /syncToGoogle\(nextVideos, currentHandle, nextVideos\.find\(v => v\.url === url\)\)/);
+    assert.match(app, /keepEdit\(next, url\);/);
+    assert.match(app, /keepEdit\(nextVideos, url\);/);
     assert.match(app, /if \(changedVideo\) await writeVideoRowToSheet\(token, sid, tab, changedVideo\);\s*else await writeVideosToSheet\(token, sid, tab, videosToSave\);/);
     assert.doesNotMatch(app, /A2:H'\)\)\}:clear`[\s\S]*?A2:H'\);/);
 });
