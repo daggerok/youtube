@@ -119,6 +119,6 @@ test('no previous rows gives the channel list as is', () => {
 });
 
 test('Full Refresh writes the merged list built from cache and sheet rows', () => {
-    assert.match(app, /finalData = mergeFullRefresh\(processedNew, \[\.\.\.cachedData, \.\.\.\(sheetData \|\| \[\]\)\]\);/);
+    assert.match(app, /finalData = mergeFullRefresh\(processedNew, savedRows\);/);
     assert.doesNotMatch(app, /finalData = processedNew;/);
 });

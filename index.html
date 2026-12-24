@@ -257,6 +257,40 @@
         const handAdded = [...kept].filter(([key]) => !channelKeys.has(key)).map(([, v]) => v);
         return [...channel, ...handAdded];
     }
+
+    function timeOf(value) {
+        return Date.parse(value || '') || 0;
+    }
+
+    // Sheet rows with the status and note edits this browser made later than the sheet's own
+    // `updated` (made without Google, or their write failed), then the edited local rows the
+    // sheet does not have. Everything else comes from the sheet. A row that was only found on
+    // YouTube has updated = created: it is not an edit and never replaces a sheet row.
+    // changed: the sheet misses at least one of these edits and has to be written.
+    function mergeLocalEdits(localRows, sheetRows, nowIso) {
+        const edits = new Map();
+        for (const v of localRows || []) {
+            if (v && v.url && timeOf(v.updated) > timeOf(v.created)) edits.set(v.url, v);
+        }
+        const onSheet = new Set();
+        let changed = false;
+        const rows = (sheetRows || []).map(row => {
+            onSheet.add(row.url);
+            const created = row.created || nowIso;
+            const edit = edits.get(row.url);
+            if (edit && timeOf(edit.updated) > timeOf(row.updated)) {
+                changed = true;
+                return { ...row, status: edit.status || 'unwatched', note: edit.note || '', created: row.created || edit.created, updated: edit.updated };
+            }
+            return { ...row, created, updated: row.updated || created };
+        });
+        for (const [url, v] of edits) {
+            if (onSheet.has(url)) continue;
+            changed = true;
+            rows.push(v);
+        }
+        return { rows, changed };
+    }
 </script>
 
 <script id="csv-utils">
@@ -317,11 +351,23 @@
     const saveGsConfig = (cfg) => { try { localStorage.setItem(LS_GS, JSON.stringify(cfg)); } catch {} };
 
     // --- Data Storage (Local) ---
+    // Lists the browser refused to store (storage full or blocked) stay here until the page is
+    // closed, so connecting Google Sheets can still save the edits in them.
+    const unsavedCache = {};
+    const CACHE_ERROR = "This browser's storage is full or blocked: changes are kept only until this page is reloaded or closed. Connect Google Sheets or free some browser storage to save them.";
     const getCache = (channelId) => {
+        if (unsavedCache[channelId]) return unsavedCache[channelId];
         try { return JSON.parse(localStorage.getItem(`yt-data-${channelId}`)) || null; } catch { return null; }
     };
     const setCache = (channelId, data) => {
-        try { localStorage.setItem(`yt-data-${channelId}`, JSON.stringify(data)); } catch {}
+        try {
+            localStorage.setItem(`yt-data-${channelId}`, JSON.stringify(data));
+            delete unsavedCache[channelId];
+            return true;
+        } catch {
+            unsavedCache[channelId] = data;
+            return false;
+        }
     };
 
     const getMetaMap = () => {
@@ -498,12 +544,12 @@
         try {
             const r = await sa(`/spreadsheets/${id}/values/${encodeURIComponent(sr(t, 'A2:H'))}`, tok);
             const rows = r.values || [];
-            const nowIso = new Date().toISOString();
+            // Missing dates stay empty: a made-up "now" would beat a newer local edit.
             // Keep every row with a url: a hand-added http:// or non-YouTube row stays in the
             // list and survives the next full write; it is only rendered without a link.
             return rows.map(row => {
-                const created = row[6] ? row[6] : nowIso;
-                const updated = row[7] ? row[7] : created;
+                const created = row[6] || '';
+                const updated = row[7] || created;
                 return {
                     datetime: row[0] || '',
                     type: row[1] || 'Video',
@@ -928,6 +974,11 @@
             }
         }, [gsConfig.clientId, gsConfig.spreadsheetId, gsConfig.lastAccountEmail, currentChannelId, runWithGoogleAuth, log]);
 
+        // Tell the owner when a list is saved nowhere: not in this browser and not in the sheet.
+        const reportSaved = useCallback((saved) => {
+            setError(prev => (saved ? (prev === CACHE_ERROR ? null : prev) : CACHE_ERROR));
+        }, []);
+
         // --- Existing handleFetch (enhanced with Google Sheets) ---
         const handleFetch = async (mode = 'load') => {
             if (!apiKey.trim() && mode !== 'load') {
@@ -992,8 +1043,12 @@
                 if (mode === 'load') {
                     let dataToUse = null;
 
+                    let sheetOutdated = googleReadSucceeded && sheetData.length === 0;
+
                     if (sheetData && sheetData.length > 0) {
-                        dataToUse = sheetData;
+                        const merged = mergeLocalEdits(cachedData, sheetData, new Date().toISOString());
+                        dataToUse = merged.rows;
+                        sheetOutdated = merged.changed;
                         log(`📦 Loaded from Google Sheets + local merge`);
                     } else if (cachedData.length > 0) {
                         dataToUse = cachedData;
@@ -1014,11 +1069,11 @@
                         }));
                         setVideos(dataToUse);
                         // also update cache
-                        setCache(meta.channelId, dataToUse);
-                        // Populate a newly-created/empty cloud tab even when no YouTube API key is available.
-                        if (googleReadSucceeded && sheetData.length === 0) {
-                            await syncToGoogle(dataToUse, handle);
-                        }
+                        const cached = setCache(meta.channelId, dataToUse);
+                        // Populate a newly-created/empty cloud tab even when no YouTube API key is available,
+                        // and send the local edits the sheet has not got yet.
+                        const synced = sheetOutdated ? await syncToGoogle(dataToUse, handle) : googleReadSucceeded;
+                        reportSaved(cached || synced);
                         setLoading(false);
                         return;
                     }
@@ -1057,14 +1112,22 @@
 
                 log(`📥 Fetched ${newItems.length} raw items across ${pageCount} pages.`);
 
+                // Read the cache again: the owner may have edited a row while YouTube was loading.
+                const localRows = getCache(meta.channelId) || [];
+                // Cache first, then the sheet with the newer local edits: the later row wins.
+                const savedRows = [
+                    ...localRows,
+                    ...mergeLocalEdits(localRows, sheetData, new Date().toISOString()).rows
+                ];
+
                 // Merge status/note/created/updated from both cache + sheetData
                 const statusMap = {};
                 const noteMap = {};
                 const createdMap = {};
                 const updatedMap = {};
-                [...cachedData, ...(sheetData || [])].forEach(v => {
-                    // Sheet rows are applied last and are authoritative, including an
-                    // explicit "unwatched" status or a cleared note.
+                savedRows.forEach(v => {
+                    // Sheet rows are applied last, including an explicit "unwatched" status
+                    // or a cleared note; only a newer local edit replaces them.
                     if (v.status) statusMap[v.url] = v.status;
                     if (Object.prototype.hasOwnProperty.call(v, 'note')) noteMap[v.url] = v.note || '';
                     if (v.created) createdMap[v.url] = v.created;
@@ -1097,8 +1160,8 @@
                 if (mode === 'update') {
                     // combine with existing (dedup by url)
                     const existingMap = {};
-                    // Cloud rows are loaded after local cache so cross-device status/note changes win.
-                    [...cachedData, ...(sheetData || [])].forEach(v => { existingMap[v.url] = v; });
+                    // Cloud rows come after local cache so newer cross-device status/note changes win.
+                    savedRows.forEach(v => { existingMap[v.url] = v; });
                     processedNew.forEach(v => { existingMap[v.url] = v; });
                     finalData = Object.values(existingMap).sort((a, b) => (b.datetime || '').localeCompare(a.datetime || ''));
                     log(`✅ Smart Update complete. Merged ${processedNew.length} new items. Total: ${finalData.length}`);
@@ -1111,7 +1174,7 @@
                     }
                 } else {
                     // Rows that are not channel videos (hand-added) stay after the channel list.
-                    finalData = mergeFullRefresh(processedNew, [...cachedData, ...(sheetData || [])]);
+                    finalData = mergeFullRefresh(processedNew, savedRows);
                     const keptRows = finalData.length - processedNew.length;
                     log(`✅ Full Refresh complete. ${finalData.length} items${keptRows ? ` (${keptRows} hand-added kept)` : ''}.`);
 
@@ -1135,13 +1198,12 @@
                 }));
 
                 setVideos(finalData);
-                setCache(meta.channelId, finalData);
+                const cached = setCache(meta.channelId, finalData);
 
                 // Only write after a successful cloud read. This prevents a transient
                 // auth/network failure from overwriting newer cross-device sheet data.
-                if (googleReadSucceeded) {
-                    await syncToGoogle(finalData, handle);
-                }
+                const synced = googleReadSucceeded && await syncToGoogle(finalData, handle);
+                reportSaved(cached || synced);
 
             } catch (err) {
                 log(`❌ Error: ${err.message}`);
@@ -1162,21 +1224,28 @@
             // eslint-disable-next-line react-hooks/exhaustive-deps
         }, []);
 
+        // One edited row (status or note): keep the list here and write the row to the sheet.
+        const keepEdit = async (next, url) => {
+            setVideos(next);
+            const cached = setCache(currentChannelId, next);
+            const synced = isGoogleReady && await syncToGoogle(next, currentHandle, next.find(v => v.url === url));
+            reportSaved(cached || synced);
+        };
+
         // --- Save Note (enhanced with GS) ---
         const saveNote = (url, text) => {
             if (!currentChannelId || !videos || !currentHandle) return;
             const nowIso = new Date().toISOString();
-            const next = videos.map(v => (
-                v.url === url ? { ...v, note: text || '', updated: nowIso, created: v.created || nowIso } : v
-            ));
-            setVideos(next);
-            setCache(currentChannelId, next);
+            const next = videos.map(v => {
+                if (v.url !== url) return v;
+                // Closing the editor without a change is not an edit: a new `updated` would
+                // make this old text beat a newer note from another device.
+                const updated = (v.note || '') === (text || '') ? v.updated : nowIso;
+                return { ...v, note: text || '', updated, created: v.created || nowIso };
+            });
             setEditNoteUrl(null);
             setEditNoteText('');
-            // Sync to GS
-            if (isGoogleReady) {
-                syncToGoogle(next, currentHandle, next.find(v => v.url === url));
-            }
+            keepEdit(next, url);
         };
 
         // Focus the freshly opened note editor and drop the caret where the user double-clicked.
@@ -1270,12 +1339,7 @@
                 return v;
             });
 
-            setVideos(nextVideos);
-            setCache(currentChannelId, nextVideos);
-            // Sync immediately to Google Sheets
-            if (isGoogleReady) {
-                syncToGoogle(nextVideos, currentHandle, nextVideos.find(v => v.url === url));
-            }
+            keepEdit(nextVideos, url);
         };
 
         // --- CSV Export (unchanged) ---
@@ -1388,6 +1452,7 @@
 
             try {
                 setGsSyncing(true);
+                setError(null);
                 const tab = getChannelTab(currentHandle || 'default', currentChannelId);
                 const sheetData = await runWithGoogleAuthFromClick(async token => {
                     await ensureVideoTab(token, sid, tab);
@@ -1395,7 +1460,12 @@
                     if (currentHandle && rows.length === 0 && videos?.length) {
                         await writeVideosToSheet(token, sid, tab, videos);
                     }
-                    return rows;
+                    if (rows.length === 0) return rows;
+                    // Edits the sheet has not got yet survive the reload and are written to it.
+                    const local = (currentChannelId && getCache(currentChannelId)) || videos;
+                    const merged = mergeLocalEdits(local, rows, new Date().toISOString());
+                    if (merged.changed) await writeVideosToSheet(token, sid, tab, merged.rows);
+                    return merged.rows;
                 });
                 updateGsConfig({ spreadsheetId: sid, spreadsheetUrl: surl(sid) });
                 log('✅ Tab ensured: ' + tab);
