@@ -53,7 +53,7 @@ const page = ({ known = ['demo', 'other'], apiKey = 'key', google = true, handle
             else tabs[h] = [...old.filter(v => v.url !== changed.url), clone(changed)];
             return true;
         },
-        reportSaved: () => {}, log: () => {}, setLogs: () => {}, setShowSettings: () => {}, setGsSyncing: () => {},
+        reportSaved: () => {}, log: () => {}, setLogs: () => {}, setShowSettings: () => {}, setGsSyncing: () => {}, setSheetOkTab: () => {},
         updateGsConfig: () => {}, formatDate: String, em: e => e.message, nid: v => v, surl: v => v,
         getChannelTab: h => h, ensureVideoTab: async () => {},
         readVideosFromSheet: async (_, __, tab) => clone(tabs[tab] || []),
@@ -171,6 +171,29 @@ test('an unknown channel without a YouTube key says so and keeps the list', asyn
     await p.ui().handleFetch('load');
     assert.match(p.state.error, /@other is not opened/);
     assert.deepEqual(shown(p), ['demo', 'id-demo', ['d1']]);
+});
+
+test('Update reads the page to its end: a known video does not hide the unknown ones below it', async () => {
+    const p = page();
+    p.tabs.demo = [row('known', { datetime: '2024-03-01T00:00:00Z' })];
+    p.env.fetch = async () => answer({ items: [video('known'), video('below')] });
+    await p.ui().handleFetch('update');
+    assert.deepEqual(ids(p.state.videos).sort(), ['below', 'known']);
+});
+
+test('an Update with nothing new does not rewrite the tab, and a row deleted there stays deleted', async () => {
+    const p = page();
+    p.tabs.demo = [row('a'), row('hand')];
+    await p.ui().handleFetch('load');
+    let writes = 0;
+    const sync = p.env.syncToGoogle;
+    p.env.syncToGoogle = async (...args) => { writes += 1; return sync(...args); };
+    p.env.fetch = async () => answer({ items: [video('a')] });
+    await p.ui().handleFetch('update');
+    assert.equal(writes, 0);
+    p.tabs.demo = p.tabs.demo.filter(v => !v.url.endsWith('hand'));
+    await p.ui().handleFetch('update');
+    assert.deepEqual([ids(p.state.videos), ids(p.tabs.demo), writes], [['a'], ['a'], 0]);
 });
 
 test('with nothing on screen the typed channel is the one the sheet is attached for', async () => {

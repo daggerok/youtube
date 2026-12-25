@@ -30,7 +30,8 @@
         })();
     </script>
 
-    <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+    <!-- A copy of https://cdn.tailwindcss.com/3.4.17 (MIT): the CDN allows no checksum, and this origin keeps the keys of every app -->
+    <script src="./lib/tailwind-3.4.17.js" integrity="sha384-igm5BeiBt36UU4gqwWS7imYmelpTsZlQ45FZf+XBn9MuJbn4nQr7yx1yFydocC/K"></script>
     <script>
         tailwind.config = {
             darkMode: 'class',
@@ -267,12 +268,15 @@
     // sheet does not have. Everything else comes from the sheet. A row that was only found on
     // YouTube has updated = created: it is not an edit and never replaces a sheet row.
     // changed: the sheet misses at least one of these edits and has to be written.
-    function mergeLocalEdits(localRows, sheetRows, nowIso) {
+    // With a sheetId the rows are marked as seen on that sheet (field onSheet), and a local row
+    // with that mark which the sheet no longer has stays deleted.
+    function mergeLocalEdits(localRows, sheetRows, nowIso, sheetId) {
         const edits = new Map();
-        for (const v of localRows || []) {
+        for (const v of dropDeletedRows(localRows, sheetRows, sheetId)) {
             if (v && v.url && timeOf(v.updated) > timeOf(v.created)) edits.set(v.url, v);
         }
         const onSheet = new Set();
+        const mark = sheetId ? { onSheet: sheetId } : {};
         let changed = false;
         const rows = (sheetRows || []).map(row => {
             onSheet.add(row.url);
@@ -280,9 +284,9 @@
             const edit = edits.get(row.url);
             if (edit && timeOf(edit.updated) > timeOf(row.updated)) {
                 changed = true;
-                return { ...row, status: edit.status || 'unwatched', note: edit.note || '', created: row.created || edit.created, updated: edit.updated };
+                return { ...row, ...mark, status: edit.status || 'unwatched', note: edit.note || '', created: row.created || edit.created, updated: edit.updated };
             }
-            return { ...row, created, updated: row.updated || created };
+            return { ...row, ...mark, created, updated: row.updated || created };
         });
         for (const [url, v] of edits) {
             if (onSheet.has(url)) continue;
@@ -290,6 +294,48 @@
             rows.push(v);
         }
         return { rows, changed };
+    }
+
+    // Rows the sheet once had and no longer has were deleted there by hand. Only a successful,
+    // not empty read of the same spreadsheet says so: a new or other one keeps every local row.
+    function dropDeletedRows(localRows, sheetRows, sheetId) {
+        const rows = localRows || [];
+        if (!sheetId || !sheetRows || !sheetRows.length) return rows;
+        const present = new Set(sheetRows.map(v => videoRowKey(v.url)));
+        return rows.filter(v => !v || v.onSheet !== sheetId || present.has(videoRowKey(v.url)));
+    }
+
+    // The same rows with the same cells as the sheet writes, in any order: nothing to write then.
+    function sameSheetRows(a, b) {
+        const cells = v => JSON.stringify([v.datetime || '', v.type || 'Video', v.name || '', v.url || '', v.status || 'unwatched', v.note || '', v.created || '', v.updated || v.created || '']);
+        const text = rows => JSON.stringify((rows || []).map(cells).sort());
+        return text(a) === text(b);
+    }
+
+    // Whole words only: "Delivery", "Olive" and "Upstream" are not live streams.
+    function videoType(title) {
+        const text = String(title ?? '');
+        if (/\bshorts\b/i.test(text)) return 'Shorts';
+        if (/\b(live|livestream|stream|streams|streaming)\b/i.test(text)) return 'Live';
+        return 'Video';
+    }
+
+    // A record that several tabs share: write only the fields this tab has changed since its own
+    // last write (and the ones the record does not have), so a change in one tab keeps what
+    // another tab saved, such as a new API key.
+    function changedFields(stored, last, next) {
+        const out = { ...stored };
+        for (const key of Object.keys(next)) {
+            if (!(key in out) || (last && JSON.stringify(last[key]) !== JSON.stringify(next[key]))) out[key] = next[key];
+        }
+        return out;
+    }
+
+    // The handle of a channel address, in any alphabet; '' without an @.
+    function channelHandle(value) {
+        const m = String(value ?? '').match(/@([^/?#\s]+)/);
+        if (!m) return '';
+        try { return decodeURIComponent(m[1]); } catch { return m[1]; }
     }
 </script>
 
@@ -299,8 +345,11 @@
     const EXPORT_CSV_TITLE = 'Export: the videos as a CSV file';
 
     // Every field is quoted and inner quotes doubled, so commas, quotes and newlines stay in one cell.
+    // Titles are written by other people: text a spreadsheet would run as a formula gets a leading '.
     function csvField(value) {
-        return `"${String(value ?? '').replace(/"/g, '""')}"`;
+        const text = String(value ?? '');
+        const safe = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text;
+        return `"${safe.replace(/"/g, '""')}"`;
     }
 
     // [iso, date, time] for a parseable datetime, else three empty cells:
@@ -348,7 +397,13 @@
     const getGsConfig = () => {
         try { return JSON.parse(localStorage.getItem(LS_GS)) || { clientId: '', spreadsheetId: '', lastAccountEmail: '' }; } catch { return { clientId: '', spreadsheetId: '', lastAccountEmail: '' }; }
     };
-    const saveGsConfig = (cfg) => { try { localStorage.setItem(LS_GS, JSON.stringify(cfg)); } catch {} };
+    const saveGsConfig = (cfg, last) => {
+        try {
+            let stored = {};
+            try { stored = JSON.parse(localStorage.getItem(LS_GS)) || {}; } catch {}
+            localStorage.setItem(LS_GS, JSON.stringify(changedFields(stored, last, cfg)));
+        } catch {}
+    };
 
     // --- Data Storage (Local) ---
     // Lists the browser refused to store (storage full or blocked) stay here until the page is
@@ -368,6 +423,14 @@
             unsavedCache[channelId] = data;
             return false;
         }
+    };
+
+    // After a write of the whole list: these rows are on the sheet now. The cache is read again,
+    // an edit made during the write stays.
+    const markOnSheet = (channelId, rows, sheetId) => {
+        const written = new Set(rows.map(v => v.url));
+        const cached = getCache(channelId);
+        if (cached) setCache(channelId, cached.map(v => (written.has(v.url) ? { ...v, onSheet: sheetId } : v)));
     };
 
     const getMetaMap = () => {
@@ -507,7 +570,7 @@
     const fp = async (tok) => gf(USERINFO, tok);
 
     const getChannelTab = (handle, channelId) => {
-        const safe = (handle || channelId || 'default').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+        const safe = (handle || channelId || 'default').replace(/[^\p{L}\p{M}\p{N}_-]/gu, '_').slice(0, 80);
         return `${DEFAULT_SHEET_PREFIX}${safe}`;
     };
 
@@ -672,6 +735,38 @@
         return { spreadsheetId: newId, spreadsheetUrl: res.spreadsheetUrl || surl(newId) };
     };
 
+    // One note editor keeps its draft to itself: a typed letter does not redraw the whole list.
+    // draftRef holds the text for the save button and for a second mount of the same editor.
+    const NoteEditor = ({ draftRef, editorRef, onSave, onCancel, className, style }) => {
+        const [text, setText] = useState(draftRef.current);
+        return (
+            <textarea
+                rows={1}
+                ref={editorRef}
+                value={text}
+                onChange={e => { draftRef.current = e.target.value; setText(e.target.value); }}
+                onInput={e => fitNoteEditorToContent(e.currentTarget)}
+                onBlur={onSave}
+                onKeyDown={event => {
+                    if (event.key === 'Enter' && !event.shiftKey) {
+                        event.preventDefault();
+                        onSave();
+                    } else if (event.key === 'Escape') {
+                        event.preventDefault();
+                        onCancel();
+                    }
+                }}
+                className={className}
+                style={style}
+                title="Edit note (Enter to save, Shift+Enter for a new line, Esc to cancel)"
+                placeholder="Write a note…"
+            />
+        );
+    };
+
+    // The table needs this width, narrower screens get cards (the same query as the CSS).
+    const WIDE_QUERY = '(min-width:1440px)';
+
     // --- App ---
     const REPO_URL = 'https://github.com/daggerok/youtube';
 
@@ -707,8 +802,7 @@
         const [currentChannelId, setCurrentChannelId] = useState(null);
         const [currentHandle, setCurrentHandle] = useState(() => {
             const url = prefs.channelUrl || 'https://www.youtube.com/@InnerCircleTrader';
-            const m = url.match(/@([a-zA-Z0-9_\\-\\.]+)/);
-            return m ? m[1] : null;
+            return channelHandle(url) || null;
         });
         // The handle of the list on screen, readable after an await.
         const shownHandleRef = useRef(currentHandle);
@@ -718,8 +812,20 @@
         const [logs, setLogs] = useState([]); // {id, msg, ts}
         const [showDebug, setShowDebug] = useState(false);
         const [editNoteUrl, setEditNoteUrl] = useState(null);
-        const [editNoteText, setEditNoteText] = useState('');
+        // The draft of the open note editor: a ref, so typing redraws only the editor.
+        const noteDraftRef = useRef('');
         const cancelNoteBlurRef = useRef(false);
+        const [wide, setWide] = useState(() => { try { return window.matchMedia(WIDE_QUERY).matches; } catch { return true; } });
+        useEffect(() => {
+            let mq = null;
+            try { mq = window.matchMedia(WIDE_QUERY); } catch { return undefined; }
+            const on = e => {
+                noteCaretAppliedRef.current = false;
+                setWide(e.matches);
+            };
+            mq.addEventListener('change', on);
+            return () => mq.removeEventListener('change', on);
+        }, []);
         // Desired caret offset inside the note editor: a number for the clicked position, or
         // null to fall back to the end of the note (or the beginning when it is empty).
         const noteCaretRef = useRef(null);
@@ -749,7 +855,10 @@
         const gTokRef = useRef(null);
         const gTokExpiresAtRef = useRef(0);
         const gAuthPromiseRef = useRef(null);
-        const googleSessionDisabledRef = useRef(false);
+        // Disconnect holds across reloads, until a click connects again.
+        const googleSessionDisabledRef = useRef(Boolean(gsCfg.disconnected));
+        // The tab of the last successful read or write of the sheet, null after a failure.
+        const [sheetOkTab, setSheetOkTab] = useState(null);
         const [showGsSetup, setShowGsSetup] = useState(false);
 
         // Sensitive fields eye toggle & copy feedback state
@@ -795,14 +904,19 @@
             setLogs(p => [...p.slice(-29), { msg, ts }]);
         }, []);
 
-        // Save prefs (extended)
+        // Save prefs (extended): only what this tab changed, another tab keeps its own changes
+        const savedPrefsRef = useRef(null);
         useEffect(() => {
-            sp({ apiKey, channelUrl, dark, themeMode, scaleSlider, sortConfig, filters });
+            const next = { apiKey, channelUrl, dark, themeMode, scaleSlider, sortConfig, filters };
+            sp(changedFields(lp(), savedPrefsRef.current, next));
+            savedPrefsRef.current = next;
         }, [apiKey, channelUrl, dark, themeMode, scaleSlider, sortConfig, filters]);
 
         // Save Google config
+        const savedGsRef = useRef(null);
         useEffect(() => {
-            saveGsConfig(gsConfig);
+            saveGsConfig(gsConfig, savedGsRef.current);
+            savedGsRef.current = gsConfig;
         }, [gsConfig]);
 
         useEffect(() => {
@@ -826,10 +940,7 @@
             return () => { window.removeEventListener('beforeprint', before); window.removeEventListener('afterprint', after); };
         }, [dark]);
 
-        const extractUsername = (url) => {
-            const match = url.match(/@([a-zA-Z0-9_\-\\.]+)/);
-            return match ? match[1] : url.trim();
-        };
+        const extractUsername = (url) => channelHandle(url) || url.trim();
 
         // --- Google Auth helpers ---
         // Google Identity Services access tokens are short-lived and intentionally stay in memory.
@@ -854,6 +965,7 @@
                     gTokRef.current = token;
                     gTokExpiresAtRef.current = Date.now() + expiresInSeconds * 1000;
                     googleSessionDisabledRef.current = false;
+                    setGsConfig(p => (p.disconnected ? { ...p, disconnected: false } : p));
                     setIsGoogleAuthed(true);
 
                     try {
@@ -925,6 +1037,7 @@
             gTokExpiresAtRef.current = 0;
             setIsGoogleAuthed(false);
             setGEmail('');
+            setGsConfig(p => ({ ...p, disconnected: true }));
             log('🔌 Disconnected from Google Sheets');
         }, [log]);
 
@@ -955,6 +1068,7 @@
                 });
                 if (changedVideo) await sendEdit(editKey(tab, changedVideo.url), field, write);
                 else await queueSheetWrite(write);
+                setSheetOkTab(tab);
 
                 if (changedVideo) {
                     log(`☁️ Synced 1 video row → tab: ${tab}`);
@@ -977,13 +1091,15 @@
             } catch (err) {
                 log(`❌ Google sync error: ${em(err)}`);
                 setError(`Google Sheets sync failed: ${em(err)}`);
+                setSheetOkTab(null);
                 return false;
             } finally {
                 setGsSyncing(false);
             }
         }, [gsConfig.clientId, gsConfig.spreadsheetId, gsConfig.lastAccountEmail, currentChannelId, runWithGoogleAuth, log]);
 
-        const loadFromGoogle = useCallback(async (handleForTab) => {
+        // onError gets the message when Google refuses the read (a failed silent sign-in is normal).
+        const loadFromGoogle = useCallback(async (handleForTab, onError) => {
             const sid = nid(gsConfig.spreadsheetId);
             const canUseGoogle = !googleSessionDisabledRef.current &&
                 Boolean(gsConfig.clientId && sid && (gTokRef.current || gsConfig.lastAccountEmail));
@@ -1009,9 +1125,12 @@
                     if (sheetVideos.length > 2) log(`   … +${sheetVideos.length-2} more`);
                 }
                 // [] means the cloud read succeeded but this channel tab is empty.
+                setSheetOkTab(tab);
                 return sheetVideos;
             } catch (err) {
                 log(`⚠️ Google load error (will use local): ${em(err)}`);
+                setSheetOkTab(null);
+                if (err?.status && onError) onError(`Google Sheets read failed, showing the copy of this browser: ${em(err)}`);
                 return null;
             } finally {
                 setGsSyncing(false);
@@ -1057,34 +1176,50 @@
             // With a list on screen the old channel stays until the new one is loaded.
             if (!videos) showHandle(handle);
             let meta = getMetaMap()[handle];
+            const onReadError = message => { if (!overtaken()) setError(message); };
+            const sid = nid(gsConfig.spreadsheetId);
 
             try {
                 // 1. Resolve metadata
                 if (!meta || mode === 'refresh') {
-                    if (!apiKey.trim()) {
-                        if (mode === 'load') {
-                            if (videos) setError(`Channel @${handle} is not opened: a YouTube API key is needed for a channel this browser does not know yet.`);
-                            return;
+                    if (!apiKey.trim() && mode === 'load') {
+                        // The sheet alone can show a channel: its tab is named after the handle.
+                        const rows = await loadFromGoogle(handle, onReadError);
+                        if (overtaken()) return;
+                        if (rows && rows.length) {
+                            const list = mergeLocalEdits(getCache(`@${handle}`) || [], rows, new Date().toISOString(), sid);
+                            showChannel(handle, `@${handle}`, list.rows);
+                            const cached = setCache(`@${handle}`, list.rows);
+                            const synced = list.changed ? await syncToGoogle(list.rows, handle) : true;
+                            reportSaved(cached || synced);
+                        } else if (videos) {
+                            setError(`Channel @${handle} is not opened: a YouTube API key is needed for a channel this browser does not know yet.`);
                         }
+                        return;
                     }
                     log(`🔍 API: Resolving channel metadata: @${handle}`);
-                    const searchUrl = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=channel&q=${encodeURIComponent(handle)}&key=${apiKey}`;
-                    const sRes = await fetch(searchUrl);
-                    if (!sRes.ok) throw new Error(`Search API error. Status: ${sRes.status}`);
-                    const sData = await sRes.json();
+                    const channels = async query => {
+                        const res = await fetch(`https://www.googleapis.com/youtube/v3/channels?part=contentDetails,snippet&${query}&key=${apiKey}`);
+                        if (!res.ok) throw new Error(`Channels API error. Status: ${res.status}`);
+                        return (await res.json()).items || [];
+                    };
+                    let items;
+                    if (channelHandle(channelUrl)) {
+                        // A handle names exactly one channel, a search only guesses.
+                        items = await channels(`forHandle=${encodeURIComponent(`@${handle}`)}`);
+                    } else {
+                        const sRes = await fetch(`https://www.googleapis.com/youtube/v3/search?part=snippet&type=channel&q=${encodeURIComponent(handle)}&key=${apiKey}`);
+                        if (!sRes.ok) throw new Error(`Search API error. Status: ${sRes.status}`);
+                        const found = (await sRes.json()).items || [];
+                        items = found.length ? await channels(`id=${found[0].id.channelId}`) : [];
+                    }
                     if (overtaken()) return;
-
-                    if (!sData.items || sData.items.length === 0) throw new Error(`Channel @${handle} not found.`);
-                    const channelId = sData.items[0].id.channelId;
-
-                    const chDetailsUrl = `https://www.googleapis.com/youtube/v3/channels?part=contentDetails,snippet&id=${channelId}&key=${apiKey}`;
-                    const chRes = await fetch(chDetailsUrl);
-                    const chData = await chRes.json();
+                    if (!items.length) throw new Error(`Channel @${handle} not found.`);
 
                     meta = {
-                        channelId: channelId,
-                        title: chData.items[0].snippet.title,
-                        uploadsPlaylistId: chData.items[0].contentDetails.relatedPlaylists.uploads
+                        channelId: items[0].id,
+                        title: items[0].snippet.title,
+                        uploadsPlaylistId: items[0].contentDetails.relatedPlaylists.uploads
                     };
                     saveMetaMap(handle, meta);
                 } else if (mode !== 'load') {
@@ -1096,10 +1231,16 @@
                 // Read cloud state before every YouTube update, including Full Refresh.
                 // loadFromGoogle restores/renews Google auth itself, so this works in the
                 // same startup render instead of waiting for React auth state to catch up.
-                const sheetData = await loadFromGoogle(handle);
+                const sheetData = await loadFromGoogle(handle, onReadError);
                 if (overtaken()) return;
                 const googleReadSucceeded = Array.isArray(sheetData);
-                const cachedData = getCache(meta.channelId) || [];
+                // The second cache is of a visit without a YouTube key, known by the handle only.
+                const readCache = () => {
+                    const own = getCache(meta.channelId) || [];
+                    const urls = new Set(own.map(v => v.url));
+                    return [...(getCache(`@${handle}`) || []).filter(v => !urls.has(v.url)), ...own];
+                };
+                const cachedData = readCache();
                 const knownUrls = new Set([
                     ...cachedData,
                     ...(sheetData || [])
@@ -1112,7 +1253,7 @@
                     let sheetOutdated = googleReadSucceeded && sheetData.length === 0;
 
                     if (sheetData && sheetData.length > 0) {
-                        const merged = mergeLocalEdits(cachedData, sheetData, new Date().toISOString());
+                        const merged = mergeLocalEdits(cachedData, sheetData, new Date().toISOString(), sid);
                         dataToUse = merged.rows;
                         sheetOutdated = merged.changed;
                         log(`📦 Loaded from Google Sheets + local merge`);
@@ -1138,6 +1279,7 @@
                         // Populate a newly-created/empty cloud tab even when no YouTube API key is available,
                         // and send the local edits the sheet has not got yet.
                         const synced = sheetOutdated ? await syncToGoogle(dataToUse, handle) : googleReadSucceeded;
+                        if (sheetOutdated && synced) markOnSheet(meta.channelId, dataToUse, sid);
                         reportSaved(cached || synced);
                         return;
                     }
@@ -1163,9 +1305,10 @@
                         for (let item of pData.items) {
                             const videoId = item.snippet.resourceId.videoId;
                             const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
+                            // The page is read to its end: a known video can sit above unknown ones.
                             if (mode === 'update' && knownUrls.has(videoUrl)) {
                                 hitExisting = true;
-                                break;
+                                continue;
                             }
                             newItems.push(item);
                         }
@@ -1178,11 +1321,11 @@
                 log(`📥 Fetched ${newItems.length} raw items across ${pageCount} pages.`);
 
                 // Read the cache again: the owner may have edited a row while YouTube was loading.
-                const localRows = getCache(meta.channelId) || [];
+                const localRows = dropDeletedRows(readCache(), sheetData, sid);
                 // Cache first, then the sheet with the newer local edits: the later row wins.
                 const savedRows = [
                     ...localRows,
-                    ...mergeLocalEdits(localRows, sheetData, new Date().toISOString()).rows
+                    ...mergeLocalEdits(localRows, sheetData, new Date().toISOString(), sid).rows
                 ];
 
                 // Merge status/note/created/updated from both cache + sheetData
@@ -1205,13 +1348,9 @@
                     const videoId = item.snippet.resourceId.videoId;
                     const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
 
-                    let type = 'Video';
-                    if (title.toLowerCase().includes('#shorts') || title.toLowerCase().includes('shorts')) type = 'Shorts';
-                    else if (title.toLowerCase().includes('live') || title.toLowerCase().includes('stream')) type = 'Live';
-
                     return {
                         datetime: item.snippet.publishedAt,
-                        type,
+                        type: videoType(title),
                         name: title,
                         url: videoUrl,
                         status: statusMap[videoUrl] || 'unwatched',
@@ -1267,7 +1406,9 @@
 
                 // Only write after a successful cloud read. This prevents a transient
                 // auth/network failure from overwriting newer cross-device sheet data.
-                const synced = googleReadSucceeded && await syncToGoogle(finalData, handle);
+                // An unchanged list is not written: a write could lose an edit made meanwhile elsewhere.
+                const synced = googleReadSucceeded && (sameSheetRows(finalData, sheetData) || await syncToGoogle(finalData, handle));
+                if (synced) markOnSheet(meta.channelId, finalData, sid);
                 reportSaved(cached || synced);
 
             } catch (err) {
@@ -1302,7 +1443,6 @@
         const saveNote = (url, text) => {
             if (!currentChannelId || !videos || !currentHandle) return;
             setEditNoteUrl(null);
-            setEditNoteText('');
             // Closing the editor without a change is not an edit: writing this old text would
             // erase a newer note from another device.
             if (videos.some(v => v.url === url && (v.note || '') === (text || ''))) return;
@@ -1354,7 +1494,7 @@
             // which can transiently collapse the row and clamp the scroll position.
             noteViewRef.current = { x: window.scrollX, y: window.scrollY };
             setEditNoteUrl(video.url);
-            setEditNoteText(video.note || '');
+            noteDraftRef.current = video.note || '';
             // Preferred: caret at the clicked position within the note text. Fallback (clicked
             // elsewhere, pencil button, or an empty note): end of the note, else the beginning.
             const clicked = event ? caretOffsetFromNotePoint(event) : null;
@@ -1367,7 +1507,6 @@
             // Ignore a blur caused by removing the focused editor during cancellation.
             cancelNoteBlurRef.current = true;
             setEditNoteUrl(null);
-            setEditNoteText('');
             setTimeout(() => { cancelNoteBlurRef.current = false; }, 0);
         };
 
@@ -1376,17 +1515,7 @@
                 cancelNoteBlurRef.current = false;
                 return;
             }
-            saveNote(url, editNoteText);
-        };
-
-        const handleNoteEditorKeyDown = (event, url) => {
-            if (event.key === 'Enter' && !event.shiftKey) {
-                event.preventDefault();
-                saveNote(url, editNoteText);
-            } else if (event.key === 'Escape') {
-                event.preventDefault();
-                cancelNoteEdit();
-            }
+            saveNote(url, noteDraftRef.current);
         };
 
         // --- Status Toggle (enhanced with GS) ---
@@ -1522,13 +1651,14 @@
                 const sheetData = await runWithGoogleAuthFromClick(token => queueSheetWrite(async () => {
                     await ensureVideoTab(token, sid, tab);
                     const rows = currentHandle ? await readVideosFromSheet(token, sid, tab) : [];
+                    setSheetOkTab(tab);
                     if (currentHandle && rows.length === 0 && videos?.length) {
                         await writeVideosToSheet(token, sid, tab, videos);
                     }
                     if (rows.length === 0) return rows;
                     // Edits the sheet has not got yet survive the reload and are written to it.
                     const local = (currentChannelId && getCache(currentChannelId)) || videos;
-                    const merged = mergeLocalEdits(local, rows, new Date().toISOString());
+                    const merged = mergeLocalEdits(local, rows, new Date().toISOString(), sid);
                     if (merged.changed) await writeVideosToSheet(token, sid, tab, merged.rows);
                     return merged.rows;
                 }));
@@ -1538,10 +1668,13 @@
                 // Another channel was opened meanwhile: these rows are not for the list on screen.
                 if (sheetData.length > 0 && shownHandleRef.current === currentHandle) {
                     setVideos(sheetData);
-                    if (currentChannelId) setCache(currentChannelId, sheetData);
+                    // Nothing was loaded yet: without a channel id no row could be edited.
+                    if (!currentChannelId) setCurrentChannelId(`@${currentHandle}`);
+                    setCache(currentChannelId || `@${currentHandle}`, sheetData);
                     log(`☁️ Loaded ${sheetData.length} videos from tab: ${tab}`);
                 }
             } catch (e) {
+                setSheetOkTab(null);
                 setError('Ensure tab failed: ' + em(e));
             } finally {
                 setGsSyncing(false);
@@ -1558,6 +1691,7 @@
                     if (videos?.length && currentHandle) {
                         await queueSheetWrite(() => writeVideosToSheet(token, result.spreadsheetId, tab, videos));
                     }
+                    setSheetOkTab(tab);
                     return result;
                 });
                 updateGsConfig({
@@ -1602,7 +1736,7 @@
                         <button
                             type="button"
                             onPointerDown={event => event.preventDefault()}
-                            onClick={() => saveNote(video.url, editNoteText)}
+                            onClick={() => saveNote(video.url, noteDraftRef.current)}
                             title="Save note (Enter)"
                             data-tip="Save (Enter)"
                             aria-label="Save note"
@@ -1690,7 +1824,7 @@
                             </div>
                             <div>
                                 <div className="font-semibold">2. Paste Client ID + Spreadsheet ID below</div>
-                                <p className="mt-1">Each YouTube channel will automatically get its own tab named <code>YT-@handle</code> in your spreadsheet.</p>
+                                <p className="mt-1">Each YouTube channel will automatically get its own tab named <code>YT-handle</code> in your spreadsheet.</p>
                             </div>
                             <div className="text-amber-700 dark:text-amber-300">Security: Only Client ID is used (no secrets). Token lives in memory only. Your data stays private in your Google account.</div>
                         </div>
@@ -1957,7 +2091,7 @@
                             <div className="p-5 space-y-4">
                                 <div className="space-y-2 text-xs text-slate-400">
                                     <div><strong className="text-emerald-500">Auto-Load + Cross-device Sync:</strong> LocalStorage + Google Sheets. Login with Google → same watch statuses &amp; notes on any device.</div>
-                                    <div><strong className="text-blue-400">Per-channel tabs:</strong> Each YouTube channel gets its own tab (e.g. YT-@InnerCircleTrader) inside a single spreadsheet.</div>
+                                    <div><strong className="text-blue-400">Per-channel tabs:</strong> Each YouTube channel gets its own tab (e.g. YT-InnerCircleTrader) inside a single spreadsheet.</div>
                                 </div>
 
                                 {/* YT API Key */}
@@ -2017,7 +2151,7 @@
                                         <h3 className="font-bold text-emerald-500" style={{ fontSize: `${Math.round(16 * scale)}px` }}>
                                             {processedVideos.length} / {(videos || []).length}
                                         </h3>
-                                        {isGoogleReady && currentHandle && (
+                                        {isGoogleReady && currentHandle && sheetOkTab === getChannelTab(currentHandle, currentChannelId) && (
                                             <div className="text-[10px] text-emerald-400">
                                                 ☁️ Synced to Google Sheets • tab: <span className="font-mono">{getChannelTab(currentHandle, currentChannelId)}</span>
                                             </div>
@@ -2034,7 +2168,7 @@
                                 </div>
 
                                 {/* Desktop Table */}
-                                <div className={`inventory-desktop flex-1 min-h-0 overflow-auto ${scCls}`}>
+                                {wide && <div className={`inventory-desktop flex-1 min-h-0 overflow-auto ${scCls}`}>
                                     <table className="w-full text-left border-collapse" style={{ fontSize: tblFs }}>
                                         <thead>
                                         <tr className={dark ? 'text-slate-400' : 'text-slate-500'}>
@@ -2074,18 +2208,14 @@
                                                         <div className="space-y-1">
                                                             <div className="truncate" title={v.name}>{v.name}</div>
                                                             {editNoteUrl === v.url ? (
-                                                                <textarea
-                                                                    rows={1}
-                                                                    ref={focusNoteEditor}
-                                                                    value={editNoteText}
-                                                                    onChange={e => setEditNoteText(e.target.value)}
-                                                                    onInput={e => fitNoteEditorToContent(e.currentTarget)}
-                                                                    onBlur={() => handleNoteEditorBlur(v.url)}
-                                                                    onKeyDown={event => handleNoteEditorKeyDown(event, v.url)}
+                                                                <NoteEditor
+                                                                    key={v.url}
+                                                                    draftRef={noteDraftRef}
+                                                                    editorRef={focusNoteEditor}
+                                                                    onSave={() => handleNoteEditorBlur(v.url)}
+                                                                    onCancel={cancelNoteEdit}
                                                                     className={`block w-full m-0 p-0 border-0 rounded-none bg-transparent shadow-none appearance-none font-normal leading-snug whitespace-pre-wrap break-words resize-none overflow-hidden focus:outline-none focus:ring-0 ${noteEditText}`}
                                                                     style={{ fontSize: noteFs }}
-                                                                    title="Edit note (Enter to save, Shift+Enter for a new line, Esc to cancel)"
-                                                                    placeholder="Write a note…"
                                                                 />
                                                             ) : (v.note && v.note.trim()) ? (
                                                                 <p data-note-text="true"
@@ -2131,10 +2261,10 @@
                                         )}
                                         </tbody>
                                     </table>
-                                </div>
+                                </div>}
 
                                 {/* Mobile Cards — compact icons instead of large action buttons */}
-                                <div className={`inventory-mobile flex-1 min-h-0 overflow-auto p-3 space-y-2 ${scCls}`}>
+                                {!wide && <div className={`inventory-mobile flex-1 min-h-0 overflow-auto p-3 space-y-2 ${scCls}`}>
                                     <div className="pb-1 flex gap-2">
                                         <input type="text" placeholder="Filter Name..." title={`Filter by Name. ${FILTER_HELP}`} value={filters.name} onChange={e => handleFilterChange('name', e.target.value)} className={`flex-1 min-w-0 px-3 py-2 text-xs rounded border ${inpFilter}`} />
                                         <input type="text" placeholder="Filter Status..." title={`Filter by Status. ${FILTER_HELP}`} value={filters.status} onChange={e => handleFilterChange('status', e.target.value)} className={`w-28 px-3 py-2 text-xs rounded border ${inpFilter}`} />
@@ -2191,18 +2321,14 @@
                                                     <p data-unlinked-url="true" title="Not linked (only https YouTube links open)" className={`m-0 font-mono text-[11px] break-all ${mt}`}>{v.url}</p>
                                                 )}
                                                 {editNoteUrl === v.url ? (
-                                                    <textarea
-                                                        rows={1}
-                                                        ref={focusNoteEditor}
-                                                        value={editNoteText}
-                                                        onChange={e => setEditNoteText(e.target.value)}
-                                                        onInput={e => fitNoteEditorToContent(e.currentTarget)}
-                                                        onBlur={() => handleNoteEditorBlur(v.url)}
-                                                        onKeyDown={event => handleNoteEditorKeyDown(event, v.url)}
+                                                    <NoteEditor
+                                                        key={v.url}
+                                                        draftRef={noteDraftRef}
+                                                        editorRef={focusNoteEditor}
+                                                        onSave={() => handleNoteEditorBlur(v.url)}
+                                                        onCancel={cancelNoteEdit}
                                                         className={`block w-full m-0 p-0 border-0 rounded-none bg-transparent shadow-none appearance-none font-normal leading-snug whitespace-pre-wrap break-words resize-none overflow-hidden focus:outline-none focus:ring-0 ${noteEditText}`}
                                                         style={{ fontSize: noteFs }}
-                                                        title="Edit note (Enter to save, Shift+Enter for a new line, Esc to cancel)"
-                                                        placeholder="Write a note…"
                                                     />
                                                 ) : (v.note && v.note.trim()) ? (
                                                     <p data-note-text="true"
@@ -2215,7 +2341,7 @@
                                             </div>
                                         );
                                     })}
-                                </div>
+                                </div>}
 
                             </div>
                         </div>
