@@ -587,6 +587,9 @@
         if (!id) throw new Error('No spreadsheet ID');
         const nowIso = new Date().toISOString();
         const clean = (videos || []).map(v => videoSheetRow(v, nowIso));
+        // Grid size before the write: the PUT itself grows a grid that is too small.
+        const m = await sa(`/spreadsheets/${id}?fields=sheets.properties(title,gridProperties(rowCount))`, tok);
+        const gridRows = (m?.sheets || []).find(s => s.properties?.title === t)?.properties.gridProperties?.rowCount ?? Infinity;
         if (clean.length) {
             const pr = sr(t, `A2:H${clean.length + 1}`);
             await sa(`/spreadsheets/${id}/values/${encodeURIComponent(pr)}?valueInputOption=RAW`, tok, {
@@ -594,14 +597,19 @@
                 body: JSON.stringify({ range: pr, majorDimension: 'ROWS', values: clean })
             });
         }
+        // Sheets answers 400 to a range that starts past the grid: clear only if rows are left.
+        if (gridRows <= clean.length + 1) return;
         const tail = sr(t, `A${clean.length + 2}:H`);
         await sa(`/spreadsheets/${id}/values/${encodeURIComponent(tail)}:clear`, tok, { method: 'POST', body: '{}' });
     };
 
-    // Single video change (status, note): rewrite only the row holding its url, found by
-    // reading the url column, or append it when the sheet does not have it yet.
-    // Other rows, including edits made meanwhile on another device, are left untouched.
-    const writeVideoRowToSheet = async (tok, sid, tab, video) => {
+    const EDIT_COLUMNS = { status: 'E', note: 'F' };
+
+    // Single video change: write only the changed cells (status, note) and `updated` of the
+    // row holding its url, found by reading the url column, or append the row when the sheet
+    // does not have it yet. Other cells and rows, including edits made meanwhile on another
+    // device, are left untouched.
+    const writeVideoRowToSheet = async (tok, sid, tab, video, fields) => {
         const id = nid(sid);
         const t = tab.trim();
         if (!id) throw new Error('No spreadsheet ID');
@@ -616,12 +624,38 @@
             });
             return;
         }
-        const rr = sr(t, `A${index + 2}:H${index + 2}`);
-        await sa(`/spreadsheets/${id}/values/${encodeURIComponent(rr)}?valueInputOption=RAW`, tok, {
-            method: 'PUT',
-            body: JSON.stringify({ range: rr, majorDimension: 'ROWS', values: [row] })
+        const cell = (column, value) => ({ range: sr(t, `${column}${index + 2}`), values: [[value]] });
+        const data = [...fields.map(f => cell(EDIT_COLUMNS[f], row[f === 'status' ? 4 : 5])), cell('H', row[7])];
+        await sa(`/spreadsheets/${id}/values:batchUpdate`, tok, {
+            method: 'POST',
+            body: JSON.stringify({ valueInputOption: 'RAW', data })
         });
     };
+
+    // Sheet writes run one at a time, in the order they were asked for: of two quick clicks
+    // the older one must never arrive last.
+    const sheetQueue = { last: Promise.resolve() };
+    const queueSheetWrite = (write) => {
+        const run = sheetQueue.last.then(write);
+        sheetQueue.last = run.catch(() => {});
+        return run;
+    };
+
+    // Fields of a row that did not reach the sheet (write failed, not signed in). The next
+    // write of that row sends them too, else its new `updated` would hide that they differ.
+    const unsentEdits = new Map();
+    const editKey = (tab, url) => `${tab}\n${url}`;
+    const holdEdit = (key, field) => unsentEdits.set(key, new Set(unsentEdits.get(key)).add(field));
+    const sendEdit = (key, field, write) => queueSheetWrite(async () => {
+        const fields = new Set(unsentEdits.get(key)).add(field);
+        try {
+            await write([...fields]);
+            unsentEdits.delete(key);
+        } catch (e) {
+            unsentEdits.set(key, fields);
+            throw e;
+        }
+    });
 
     const createNewSpreadsheet = async (tok, title, tabName) => {
         const t = tabName.trim() || `${DEFAULT_SHEET_PREFIX}Main`;
@@ -899,22 +933,28 @@
         }, [isGoogleAuthed, gsConfig.spreadsheetId]);
 
         // --- Google Sheets sync functions for videos ---
-        // changedVideo set: only that video's row is written (status or note edit);
-        // otherwise the whole list is written in place.
-        const syncToGoogle = useCallback(async (videosToSave, handleForTab, changedVideo = null) => {
+        // changedVideo set: only the edited field of that video's row is written (status or
+        // note edit); otherwise the whole list is written in place.
+        const syncToGoogle = useCallback(async (videosToSave, handleForTab, changedVideo = null, field = null) => {
             const sid = nid(gsConfig.spreadsheetId);
             const canUseGoogle = !googleSessionDisabledRef.current &&
                 Boolean(gsConfig.clientId && sid && (gTokRef.current || gsConfig.lastAccountEmail));
-            if (!canUseGoogle || !videosToSave || !handleForTab) return false;
+            if (!videosToSave || !handleForTab) return false;
+            const tab = getChannelTab(handleForTab, currentChannelId);
+            if (!canUseGoogle) {
+                if (changedVideo) holdEdit(editKey(tab, changedVideo.url), field);
+                return false;
+            }
 
             setGsSyncing(true);
             try {
-                const tab = getChannelTab(handleForTab, currentChannelId);
-                await runWithGoogleAuth(async token => {
+                const write = fields => runWithGoogleAuth(async token => {
                     await ensureVideoTab(token, sid, tab);
-                    if (changedVideo) await writeVideoRowToSheet(token, sid, tab, changedVideo);
+                    if (changedVideo) await writeVideoRowToSheet(token, sid, tab, changedVideo, fields);
                     else await writeVideosToSheet(token, sid, tab, videosToSave);
                 });
+                if (changedVideo) await sendEdit(editKey(tab, changedVideo.url), field, write);
+                else await queueSheetWrite(write);
 
                 if (changedVideo) {
                     log(`☁️ Synced 1 video row → tab: ${tab}`);
@@ -1250,27 +1290,27 @@
         }, []);
 
         // One edited row (status or note): keep the list here and write the row to the sheet.
-        const keepEdit = async (next, url) => {
+        const keepEdit = async (next, url, field) => {
             setVideos(next);
             const cached = setCache(currentChannelId, next);
-            const synced = isGoogleReady && await syncToGoogle(next, currentHandle, next.find(v => v.url === url));
+            if (!isGoogleReady) holdEdit(editKey(getChannelTab(currentHandle, currentChannelId), url), field);
+            const synced = isGoogleReady && await syncToGoogle(next, currentHandle, next.find(v => v.url === url), field);
             reportSaved(cached || synced);
         };
 
         // --- Save Note (enhanced with GS) ---
         const saveNote = (url, text) => {
             if (!currentChannelId || !videos || !currentHandle) return;
-            const nowIso = new Date().toISOString();
-            const next = videos.map(v => {
-                if (v.url !== url) return v;
-                // Closing the editor without a change is not an edit: a new `updated` would
-                // make this old text beat a newer note from another device.
-                const updated = (v.note || '') === (text || '') ? v.updated : nowIso;
-                return { ...v, note: text || '', updated, created: v.created || nowIso };
-            });
             setEditNoteUrl(null);
             setEditNoteText('');
-            keepEdit(next, url);
+            // Closing the editor without a change is not an edit: writing this old text would
+            // erase a newer note from another device.
+            if (videos.some(v => v.url === url && (v.note || '') === (text || ''))) return;
+            const nowIso = new Date().toISOString();
+            const next = videos.map(v => (v.url !== url
+                ? v
+                : { ...v, note: text || '', updated: nowIso, created: v.created || nowIso }));
+            keepEdit(next, url, 'note');
         };
 
         // Focus the freshly opened note editor and drop the caret where the user double-clicked.
@@ -1364,7 +1404,7 @@
                 return v;
             });
 
-            keepEdit(nextVideos, url);
+            keepEdit(nextVideos, url, 'status');
         };
 
         // --- CSV Export (unchanged) ---
@@ -1479,7 +1519,7 @@
                 setGsSyncing(true);
                 setError(null);
                 const tab = getChannelTab(currentHandle || 'default', currentChannelId);
-                const sheetData = await runWithGoogleAuthFromClick(async token => {
+                const sheetData = await runWithGoogleAuthFromClick(token => queueSheetWrite(async () => {
                     await ensureVideoTab(token, sid, tab);
                     const rows = currentHandle ? await readVideosFromSheet(token, sid, tab) : [];
                     if (currentHandle && rows.length === 0 && videos?.length) {
@@ -1491,7 +1531,7 @@
                     const merged = mergeLocalEdits(local, rows, new Date().toISOString());
                     if (merged.changed) await writeVideosToSheet(token, sid, tab, merged.rows);
                     return merged.rows;
-                });
+                }));
                 updateGsConfig({ spreadsheetId: sid, spreadsheetUrl: surl(sid) });
                 log('✅ Tab ensured: ' + tab);
 
@@ -1516,7 +1556,7 @@
                 const created = await runWithGoogleAuthFromClick(async token => {
                     const result = await createNewSpreadsheet(token, suggestedTitle, tab);
                     if (videos?.length && currentHandle) {
-                        await writeVideosToSheet(token, result.spreadsheetId, tab, videos);
+                        await queueSheetWrite(() => writeVideosToSheet(token, result.spreadsheetId, tab, videos));
                     }
                     return result;
                 });

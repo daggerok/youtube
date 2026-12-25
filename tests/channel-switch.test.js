@@ -17,6 +17,7 @@ const source = [
     block('url-utils'),
     block('refresh-utils'),
     between('const unsavedCache = {}', 'const sliderToScale'),
+    between('const sheetQueue', 'const createNewSpreadsheet'),
     between('const extractUsername', '// --- Google Auth helpers'),
     between('const showHandle', '// --- Zero-click startup sync'),
     between('const keepEdit', '// --- Save Note'),
