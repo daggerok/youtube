@@ -28,10 +28,10 @@ test('openNoteEditor remembers the clicked caret, else falls back to the note le
     const build = (editNoteUrl, noteCaretRef, noteCaretAppliedRef, caretFn) => {
         const seen = {};
         const open = new Function(
-            'editNoteUrl', 'setEditNoteUrl', 'setEditNoteText', 'caretOffsetFromNotePoint', 'noteCaretRef', 'noteCaretAppliedRef', 'noteViewRef', 'window',
+            'editNoteUrl', 'setEditNoteUrl', 'noteDraftRef', 'caretOffsetFromNotePoint', 'noteCaretRef', 'noteCaretAppliedRef', 'noteViewRef', 'window',
             `${openNoteEditor}\nreturn openNoteEditor;`,
         )(
-            editNoteUrl, u => { seen.url = u; }, t => { seen.text = t; }, caretFn,
+            editNoteUrl, u => { seen.url = u; }, { set current(t) { seen.text = t; } }, caretFn,
             noteCaretRef, noteCaretAppliedRef, seen,
             { scrollX: 4, scrollY: 2048 },
         );
@@ -66,10 +66,10 @@ test('openNoteEditor remembers the clicked caret, else falls back to the note le
 test('openNoteEditor keeps the in-progress draft when the same row is re-opened', () => {
     const openNoteEditor = source.match(/const openNoteEditor = \(video, event\) => \{[\s\S]*?\n        \};/)[0];
     const build = (editNoteUrl) => new Function(
-        'editNoteUrl', 'setEditNoteUrl', 'setEditNoteText', 'caretOffsetFromNotePoint', 'noteCaretRef', 'noteCaretAppliedRef', 'noteViewRef', 'window',
+        'editNoteUrl', 'setEditNoteUrl', 'noteDraftRef', 'caretOffsetFromNotePoint', 'noteCaretRef', 'noteCaretAppliedRef', 'noteViewRef', 'window',
         `${openNoteEditor}\nreturn openNoteEditor;`,
     )(
-        editNoteUrl, () => { throw new Error('must not re-open'); }, () => { throw new Error('must not reset'); }, () => 0,
+        editNoteUrl, () => { throw new Error('must not re-open'); }, { set current(_) { throw new Error('must not reset'); } }, () => 0,
         { current: 0 }, { current: false }, { current: null }, { scrollX: 0, scrollY: 0 },
     );
     assert.doesNotThrow(() => build('same').call(null, { url: 'same', note: 'draft' }, {}));
@@ -226,6 +226,7 @@ test('focusNoteEditor snaps the viewport back if focusing or the caret still scr
 });
 
 test('both note editors use the shared focus + caret ref', () => {
-    const refs = source.match(/ref=\{focusNoteEditor\}/g) || [];
+    const refs = source.match(/editorRef=\{focusNoteEditor\}/g) || [];
     assert.equal(refs.length, 2, 'desktop and mobile note editors must use focusNoteEditor');
+    assert.match(source, /ref=\{editorRef\}/, 'the editor must hand the ref to its textarea');
 });
