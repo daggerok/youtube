@@ -140,10 +140,74 @@
         :where(button, a[href], [role=button], summary):where(:not(:disabled, [aria-disabled=true], .cursor-grab)):is([title]:not([title=""]), [data-tip]:not([data-tip=""])),
         [data-tip]:not([data-tip=""]) :where(button, a[href], [role=button], summary):where(:not(:disabled, [aria-disabled=true], .cursor-grab)),
         :where(button, a[href], [role=button], summary):where(:not(:disabled, [aria-disabled=true], .cursor-grab)) :is([title]:not([title=""]), [data-tip]:not([data-tip=""]), svg:has(> title), svg *:has(> title)):where(:not(:disabled, .cursor-grab)) { cursor: help; }
+        /* Scroll edge fade (script scroll-fade below, workspace pattern scroll-edge-fade, owner 2026-12-25): content fades out where it
+           scrolls under a still edge. A box that scrolls is masked itself; the head stuck in it (--stuck-head) and its own
+           scrollbars (--stuck-foot, --bar-w) stay sharp. No border or background on the box: they would fade too */
+        @property --fade-top { syntax: '<length>'; inherits: false; initial-value: 0px; }
+        @property --fade-bottom { syntax: '<length>'; inherits: false; initial-value: 0px; }
+        @property --stuck-head { syntax: '<length>'; inherits: false; initial-value: 0px; }
+        @property --stuck-foot { syntax: '<length>'; inherits: false; initial-value: 0px; }
+        @property --bar-w { syntax: '<length>'; inherits: false; initial-value: 0px; }
+        @media screen {
+          [data-scroll-fade] { transition: --fade-top .25s ease-out, --fade-bottom .25s ease-out; }
+          [data-scroll-fade][data-under] { --fade-top: 1rem; }
+          [data-scroll-fade][data-more] { --fade-bottom: 1rem; }
+          [data-scroll-fade][data-under], [data-scroll-fade][data-more] {
+            --fade-mask: linear-gradient(to bottom, #000 var(--stuck-head), transparent var(--stuck-head), #000 calc(var(--stuck-head) + var(--fade-top)), #000 calc(100% - var(--stuck-foot) - var(--fade-bottom)), transparent calc(100% - var(--stuck-foot)), #000 calc(100% - var(--stuck-foot))), linear-gradient(#000, #000) right / var(--bar-w) 100% no-repeat;
+            -webkit-mask: var(--fade-mask);
+            mask: var(--fade-mask);
+          }
+        }
+        @media (prefers-reduced-motion: reduce) { [data-scroll-fade] { transition: none; } }
     </style>
 </head>
 <body class="min-h-screen">
 <div id="root"></div>
+
+<script id="scroll-fade">
+    // Content fades out softly where it scrolls under a still edge (workspace pattern scroll-edge-fade, owner 2026-12-25): the table under its head,
+    // the cards, the console and the page under the toolbar. The box is masked itself (CSS above). One listener for every box, a scroll draws nothing in React
+    const SCROLL_FADE_BOXES = '.inventory-desktop, .inventory-mobile, [data-fade-box]';
+    // which edges hide something: a scroll lands on whole pixels, so a rest of a pixel is the end
+    const scrollFadeEdges = (top, view, full) => ({ under: top > 1, more: full - view - top > 1 });
+    function setupScrollFade() {
+        const mark = box => {
+            const { under, more } = scrollFadeEdges(box.scrollTop, box.clientHeight, box.scrollHeight);
+            box.toggleAttribute('data-under', under);
+            box.toggleAttribute('data-more', more);
+        };
+        // the head stuck in the box (its cells are sticky) and its own scrollbars stay sharp
+        const measure = box => {
+            const cell = box.querySelector(':scope > table > thead th');
+            const set = (name, value) => { const text = `${Math.max(0, value)}px`; if (box.style.getPropertyValue(name) !== text) box.style.setProperty(name, text); };
+            set('--stuck-head', cell && getComputedStyle(cell).position === 'sticky' ? cell.offsetHeight : 0);
+            set('--stuck-foot', box.offsetHeight - box.clientHeight);
+            set('--bar-w', box.offsetWidth - box.clientWidth);
+            mark(box);
+        };
+        let waiting = false;
+        const schedule = () => { if (!waiting) { waiting = true; requestAnimationFrame(scan); } };
+        const sizes = new ResizeObserver(schedule);
+        const scan = () => {
+            waiting = false;
+            document.querySelectorAll(SCROLL_FADE_BOXES).forEach(box => {
+                if (!box.hasAttribute('data-scroll-fade')) {
+                    box.setAttribute('data-scroll-fade', '');
+                    sizes.observe(box);
+                }
+                for (const child of box.children) sizes.observe(child); // also the ones drawn later; a known one is not observed twice
+                measure(box);
+            });
+        };
+        // a scroll does not bubble, but it is captured
+        document.addEventListener('scroll', e => { if (e.target instanceof Element && e.target.hasAttribute('data-scroll-fade')) mark(e.target); }, { capture: true, passive: true });
+        // a card that slides in makes the box longer for a moment and no size changes when it lands
+        for (const end of ['animationend', 'transitionend']) document.addEventListener(end, schedule, true);
+        new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true });
+        schedule();
+    }
+    if (typeof document !== 'undefined') setupScrollFade();
+</script>
 
 <script id="theme-utils">
     // Theme modes of the toolbar button: light -> dark -> system -> light (pattern theme-toggle, the youtube copy of the accounts module;
@@ -2036,7 +2100,7 @@
                                             <button onClick={() => setLogs([])} className="text-[10px] px-2 py-0.5 rounded hover:bg-slate-200 dark:hover:bg-slate-700">Clear</button>
                                         </div>
                                         {logs.length > 0 ? (
-                                            <div className={`max-h-[180px] overflow-auto ${scCls} p-1`}>
+                                            <div data-fade-box className={`max-h-[180px] overflow-auto ${scCls} p-1`}>
                                                 <table className="w-full text-[11px] font-mono">
                                                     <thead>
                                                         <tr className={dark ? 'text-slate-400' : 'text-slate-500'}>
@@ -2074,7 +2138,7 @@
                 </div>
 
                 {/* Main Workspace Area */}
-                <div className={`flex-1 min-h-0 flex flex-col px-4 overflow-y-auto ${scCls}`}>
+                <div data-fade-box className={`flex-1 min-h-0 flex flex-col px-4 overflow-y-auto ${scCls}`}>
                     {/* Settings Panel — EXACT same width + style as the inventory table, animated collapse */}
                     <div className={`settings-wrap shrink-0 ${showSettings ? 'open mb-4' : ''}`}>
                         <div className="settings-inner">
