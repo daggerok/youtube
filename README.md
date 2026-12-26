@@ -9,13 +9,11 @@ Every video of a YouTube channel in one table, with a watch status and a note of
   - [Features](#features)
   - [Troubleshooting](#troubleshooting)
   - [Getting started](#getting-started)
-  - [License](#license)
 - [Оглавление](#russian)
   - [Как пользоваться](#kak-polzovatsya)
   - [Возможности](#vozmozhnosti)
   - [Если что-то не работает](#ne-rabotaet)
   - [Запуск для разработки](#zapusk)
-  - [Лицензия](#licenziya)
 
 ---
 
@@ -110,13 +108,6 @@ bun test tests                # or: node --test tests/*.test.js
 - The keys are never in the repo: the page keeps them in this browser, and a local `google.json` for your own notes is ignored by git
 - Tests read the scripts out of `index.html`, a pull request runs them in GitHub Actions
 - Deploy: GitHub Pages serves `index.html` of `main` as it is
-
-[back to contents](#toc)
-
-<a id="license"></a>
-## License
-
-MIT, see [LICENSE](LICENSE)
 
 [back to contents](#toc)
 
@@ -215,12 +206,5 @@ bun test tests                # или: node --test tests/*.test.js
 - Ключей в репозитории нет: страница хранит их в этом браузере, а локальный `google.json` для своих записей git не видит
 - Тесты берут скрипты прямо из `index.html`, pull request запускает их в GitHub Actions
 - Публикация: GitHub Pages отдаёт `index.html` из `main` как есть
-
-[к оглавлению](#toc)
-
-<a id="licenziya"></a>
-## Лицензия
-
-MIT, см. [LICENSE](LICENSE)
 
 [к оглавлению](#toc)
